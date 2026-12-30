@@ -1,102 +1,81 @@
 package main
 
 import (
+	_ "embed"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
-	"path/filepath"
+	"strings"
+	"time"
 )
 
 const (
-	serviceName = "com.usbguard.daemon"
-	plistPath   = "/Library/LaunchDaemons/com.usbguard.daemon.plist"
-	installDir  = "/usr/local/bin"
-	binaryName  = "usbguard"
+	serviceTarget = "system/com.usbguard.daemon"
+	plistPath     = "/Library/LaunchDaemons/com.usbguard.daemon.plist"
+	binaryPath    = "/usr/local/bin/usbguard" // also in the plist
 )
 
-// InstallService installs the launchd service
+//go:embed com.usbguard.daemon.plist
+var servicePlist []byte
+
+// InstallService installs the launchd service, or restarts it with the new
+// binary when it is already installed.
 func InstallService() error {
-	// Check if running as root
 	if os.Geteuid() != 0 {
-		return fmt.Errorf("must run as root to install service")
+		return errors.New("must run as root to install service")
 	}
-
-	// Ensure binary exists in install location
-	binaryPath := filepath.Join(installDir, binaryName)
-	if _, err := os.Stat(binaryPath); os.IsNotExist(err) {
-		return fmt.Errorf("binary not found at %s, please run 'go build -o usbguard .' and 'sudo cp usbguard %s' first", binaryPath, binaryPath)
+	if _, err := os.Stat(binaryPath); err != nil {
+		return fmt.Errorf("binary not found, run install.sh first: %w", err)
 	}
-
-	// Create plist file
-	plistContent := fmt.Sprintf(`<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-    <key>Label</key>
-    <string>%s</string>
-    <key>ProgramArguments</key>
-    <array>
-        <string>%s</string>
-        <string>--config</string>
-        <string>/etc/usbguard/config.yaml</string>
-    </array>
-    <key>RunAtLoad</key>
-    <true/>
-    <key>KeepAlive</key>
-    <true/>
-    <key>UserName</key>
-    <string>root</string>
-    <key>StandardOutPath</key>
-    <string>/var/log/usbguard/stdout.log</string>
-    <key>StandardErrorPath</key>
-    <string>/var/log/usbguard/stderr.log</string>
-    <key>ProcessType</key>
-    <string>Background</string>
-</dict>
-</plist>`, serviceName, binaryPath)
-
-	if err := os.WriteFile(plistPath, []byte(plistContent), 0644); err != nil {
-		return fmt.Errorf("failed to write plist: %v", err)
+	if err := os.MkdirAll("/var/log/usbguard", 0755); err != nil {
+		return err
 	}
-
-	// Load the service
-	cmd := exec.Command("launchctl", "load", "-w", plistPath)
-	if err := cmd.Run(); err != nil {
-		return fmt.Errorf("failed to load service: %v", err)
+	if err := stopService(); err != nil {
+		return err
 	}
-
-	// Start the service
-	cmd = exec.Command("launchctl", "start", serviceName)
-	if err := cmd.Run(); err != nil {
-		return fmt.Errorf("failed to start service: %v", err)
+	if err := os.WriteFile(plistPath, servicePlist, 0644); err != nil {
+		return fmt.Errorf("failed to write plist: %w", err)
 	}
+	_ = launchctl("enable", serviceTarget) // in case it was disabled before
+	return launchctl("bootstrap", "system", plistPath)
+}
 
+// UninstallService stops and removes the launchd service.
+func UninstallService() error {
+	if os.Geteuid() != 0 {
+		return errors.New("must run as root to uninstall service")
+	}
+	if err := stopService(); err != nil {
+		return err
+	}
+	if err := os.Remove(plistPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("failed to remove plist: %w", err)
+	}
 	return nil
 }
 
-// UninstallService removes the launchd service
-func UninstallService() error {
-	// Check if running as root
-	if os.Geteuid() != 0 {
-		return fmt.Errorf("must run as root to uninstall service")
+func serviceLoaded() bool { return launchctl("print", serviceTarget) == nil }
+
+// stopService unloads the service and waits, because launchd finishes later.
+func stopService() error {
+	if !serviceLoaded() {
+		return nil
 	}
-
-	// Stop the service
-	cmd := exec.Command("launchctl", "stop", serviceName)
-	_ = cmd.Run() // Ignore error if not running
-
-	// Unload the service
-	cmd = exec.Command("launchctl", "unload", "-w", plistPath)
-	if err := cmd.Run(); err != nil {
-		// Try without -w flag
-		cmd = exec.Command("launchctl", "unload", plistPath)
-		_ = cmd.Run()
+	err := launchctl("bootout", serviceTarget)
+	for i := 0; i < 50; i++ {
+		if !serviceLoaded() {
+			return nil
+		}
+		time.Sleep(200 * time.Millisecond)
 	}
+	return fmt.Errorf("service did not stop: %v", err)
+}
 
-	// Remove plist file
-	if err := os.Remove(plistPath); err != nil && !os.IsNotExist(err) {
-		return fmt.Errorf("failed to remove plist: %v", err)
+func launchctl(args ...string) error {
+	out, err := exec.Command(binLaunchctl, args...).CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("launchctl %s: %w: %s", args[0], err, strings.TrimSpace(string(out)))
 	}
-
 	return nil
 }

@@ -1,6 +1,20 @@
+# Restart after a change: sudo launchctl kickstart -k system/com.usbguard.daemon
+
+# Seconds between scans, 1 to 60. Disk changes also trigger a scan at once.
 scan_interval: 2
+
+# Models that are always allowed, as hex vendor:product IDs from "usbguard -list".
+# This allows every unit of that model. Example: ["0781:5567"]
 auto_approve: []
+
+# Where approved drives are remembered.
 auth_db_path: "/var/db/usbguard/auth.db"
+
+# Keep unapproved drives unmounted and ask. If false, only notify.
 block_unknown_devices: true
+
+# Also log drives that were allowed.
 log_all_access: true
+
+# Notify about new USB devices that are not drives.
 show_desktop_notifications: true

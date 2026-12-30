@@ -2,245 +2,109 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"os"
-	"os/exec"
 	"path/filepath"
-	"strings"
+	"sync"
 	"time"
 )
 
-// AuthManager handles device authorization
+const authDBVersion = 2
+
+// AuthManager stores the devices the user has approved.
 type AuthManager struct {
 	dbPath     string
+	mu         sync.RWMutex
 	authorized map[string]AuthorizedDevice
 }
 
-// AuthorizedDevice represents an authorized USB device
+// AuthorizedDevice is one approved device.
 type AuthorizedDevice struct {
-	DeviceID     string    `json:"device_id"`
+	Model        string    `json:"model"` // vendor:product in hex
 	SerialNumber string    `json:"serial_number"`
-	ProductName  string    `json:"product_name"`
+	Name         string    `json:"name"`
 	AuthorizedAt time.Time `json:"authorized_at"`
 }
 
-// NewAuthManager creates a new auth manager
+type authDB struct {
+	Version int                `json:"version"`
+	Devices []AuthorizedDevice `json:"devices"`
+}
+
+// NewAuthManager opens the approval list, creating its folder if needed.
 func NewAuthManager(dbPath string) (*AuthManager, error) {
-	am := &AuthManager{
-		dbPath:     dbPath,
-		authorized: make(map[string]AuthorizedDevice),
+	am := &AuthManager{dbPath: dbPath, authorized: map[string]AuthorizedDevice{}}
+	if err := os.MkdirAll(filepath.Dir(dbPath), 0700); err != nil {
+		return nil, fmt.Errorf("failed to create auth directory: %w", err)
+	}
+	data, err := os.ReadFile(dbPath)
+	if errors.Is(err, os.ErrNotExist) {
+		return am, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("failed to read approved devices: %w", err)
 	}
 
-	// Create directory if it doesn't exist
-	dir := filepath.Dir(dbPath)
-	if err := os.MkdirAll(dir, 0700); err != nil {
-		return nil, fmt.Errorf("failed to create auth directory: %v", err)
+	var db authDB
+	if err := json.Unmarshal(data, &db); err != nil || db.Version != authDBVersion {
+		// Damaged, or written by the first version, whose IDs were garbled.
+		// Start empty: devices get blocked and asked about again.
+		old := dbPath + ".old"
+		if err := os.Rename(dbPath, old); err != nil {
+			return nil, fmt.Errorf("failed to set aside unreadable approvals: %w", err)
+		}
+		log.Printf("Approved devices could not be read; moved to %s and starting empty", old)
+		return am, nil
 	}
-
-	// Load existing authorized devices
-	if err := am.load(); err != nil && !os.IsNotExist(err) {
-		return nil, fmt.Errorf("failed to load authorized devices: %v", err)
+	for _, d := range db.Devices {
+		am.authorized[authKey(d.Model, d.SerialNumber)] = d
 	}
-
 	return am, nil
 }
 
-// IsAuthorized checks if a device is authorized
-func (am *AuthManager) IsAuthorized(deviceID, serialNumber string) bool {
-	key := am.getDeviceKey(deviceID, serialNumber)
-	_, exists := am.authorized[key]
-	return exists
+func authKey(model, serial string) string { return model + ":" + serial }
+
+// IsAuthorized reports whether the device was approved. A device without a
+// serial number never is, because every unit of that model would match.
+func (am *AuthManager) IsAuthorized(d *USBDevice) bool {
+	if d.SerialNumber == "" {
+		return false
+	}
+	am.mu.RLock()
+	defer am.mu.RUnlock()
+	_, ok := am.authorized[authKey(d.Model(), d.SerialNumber)]
+	return ok
 }
 
-// AuthorizeDevice authorizes a device
-func (am *AuthManager) AuthorizeDevice(deviceID, serialNumber, productName string) error {
-	key := am.getDeviceKey(deviceID, serialNumber)
-	am.authorized[key] = AuthorizedDevice{
-		DeviceID:     deviceID,
-		SerialNumber: serialNumber,
-		ProductName:  productName,
-		AuthorizedAt: time.Now(),
+// Authorize remembers a device. Without a serial number there is nothing to
+// remember it by, so it does nothing.
+func (am *AuthManager) Authorize(d *USBDevice) error {
+	if d.SerialNumber == "" {
+		return nil
+	}
+	am.mu.Lock()
+	defer am.mu.Unlock()
+	am.authorized[authKey(d.Model(), d.SerialNumber)] = AuthorizedDevice{
+		Model: d.Model(), SerialNumber: d.SerialNumber, Name: d.Name(), AuthorizedAt: time.Now(),
 	}
 	return am.save()
 }
 
-// RemoveAuthorization removes device authorization
-func (am *AuthManager) RemoveAuthorization(deviceID, serialNumber string) error {
-	key := am.getDeviceKey(deviceID, serialNumber)
-	delete(am.authorized, key)
-	return am.save()
-}
-
-// getDeviceKey returns a unique key for a device
-func (am *AuthManager) getDeviceKey(deviceID, serialNumber string) string {
-	if serialNumber != "" {
-		return fmt.Sprintf("%s-%s", deviceID, serialNumber)
-	}
-	return deviceID
-}
-
-// load loads authorized devices from disk
-func (am *AuthManager) load() error {
-	data, err := os.ReadFile(am.dbPath)
-	if err != nil {
-		return err
-	}
-
-	var devices []AuthorizedDevice
-	if err := json.Unmarshal(data, &devices); err != nil {
-		return err
-	}
-
-	for _, dev := range devices {
-		key := am.getDeviceKey(dev.DeviceID, dev.SerialNumber)
-		am.authorized[key] = dev
-	}
-
-	return nil
-}
-
-// save saves authorized devices to disk
+// save replaces the file in one step, so a crash cannot leave half a file.
 func (am *AuthManager) save() error {
-	devices := make([]AuthorizedDevice, 0, len(am.authorized))
-	for _, dev := range am.authorized {
-		devices = append(devices, dev)
+	db := authDB{Version: authDBVersion, Devices: []AuthorizedDevice{}}
+	for _, d := range am.authorized {
+		db.Devices = append(db.Devices, d)
 	}
-
-	data, err := json.MarshalIndent(devices, "", "  ")
+	data, err := json.MarshalIndent(db, "", "  ")
 	if err != nil {
 		return err
 	}
-
-	return os.WriteFile(am.dbPath, data, 0600)
-}
-
-// GetCurrentUsername gets the currently logged-in user
-func GetCurrentUsername() (string, error) {
-	cmd := exec.Command("stat", "-f", "%Su", "/dev/console")
-	output, err := cmd.Output()
-	if err != nil {
-		return "", err
+	tmp := am.dbPath + ".tmp"
+	if err := os.WriteFile(tmp, data, 0600); err != nil {
+		return err
 	}
-	return strings.TrimSpace(string(output)), nil
-}
-
-// ShowAuthDialog displays a password prompt to the user using system authentication
-func ShowAuthDialog(info *USBDeviceInfo, config *Config, authMgr *AuthManager) (bool, error) {
-	// Get current user
-	username, err := GetCurrentUsername()
-	if err != nil {
-		log.Printf("Failed to get current user: %v", err)
-		username = "Unknown"
-	}
-
-	// Build the dialog message
-	message := buildAuthMessage(info, username)
-
-	// Create AppleScript for dialog with secure password entry
-	script := fmt.Sprintf(`
-set userPassword to ""
-try
-	display dialog "%s" with title "USB Device Authorization" default answer "" buttons {"Cancel", "Authorize"} default button "Authorize" with hidden answer
-	set userPassword to text returned of result
-on error errStr
-	return "cancelled"
-end try
-
--- Verify password using native macOS authentication
-do shell script "dscl localhost -authonly %s " & quoted form of userPassword with administrator privileges
-if result is not "" then
-	display dialog "Invalid password. Device access denied." with title "Authorization Failed" buttons {"OK"} default button "OK"
-	return "failed"
-end if
-return "success"
-	`, escapeAppleScript(message), username)
-
-	cmd := exec.Command("osascript", "-e", script)
-	output, err := cmd.CombinedOutput()
-
-	if err != nil {
-		log.Printf("Authentication dialog error: %v", err)
-		return false, nil
-	}
-
-	result := strings.TrimSpace(string(output))
-	return result == "success", nil
-}
-
-// buildAuthMessage creates a detailed message about the USB device
-func buildAuthMessage(info *USBDeviceInfo, username string) string {
-	var msg strings.Builder
-
-	msg.WriteString(fmt.Sprintf("User: %s\n", username))
-	msg.WriteString("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n\n")
-	msg.WriteString("A USB device has been detected. Please authorize to allow access.\n\n")
-	msg.WriteString("📱 DEVICE INFORMATION:\n")
-	msg.WriteString("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n")
-	msg.WriteString(fmt.Sprintf("Device:      %s %s\n", info.VendorName, info.ProductName))
-
-	if info.Manufacturer != "" && info.Manufacturer != info.VendorName {
-		msg.WriteString(fmt.Sprintf("Manufacturer: %s\n", info.Manufacturer))
-	}
-
-	if info.SerialNumber != "" {
-		msg.WriteString(fmt.Sprintf("Serial #:    %s\n", info.SerialNumber))
-	}
-
-	if info.Port > 0 {
-		msg.WriteString(fmt.Sprintf("Port:        %d\n", info.Port))
-	}
-
-	if info.LocationID != "" {
-		msg.WriteString(fmt.Sprintf("Location ID: %s\n", info.LocationID))
-	}
-
-	if info.VendorID != "" {
-		msg.WriteString(fmt.Sprintf("Vendor ID:   %s\n", info.VendorID))
-	}
-
-	if info.ProductID != "" {
-		msg.WriteString(fmt.Sprintf("Product ID:  %s\n", info.ProductID))
-	}
-
-	if info.IsHub {
-		msg.WriteString("Type:         🔌 USB Hub (Port Expander)\n")
-	} else if info.Capacity > 0 {
-		msg.WriteString("Type:         💾 Mass Storage Device\n")
-		capacityGB := float64(info.Capacity) / (1024 * 1024 * 1024)
-		msg.WriteString(fmt.Sprintf("Capacity:     %.2f GB\n", capacityGB))
-		if info.MountPoint != "" {
-			msg.WriteString(fmt.Sprintf("Mount Point: %s\n", info.MountPoint))
-		}
-	} else {
-		msg.WriteString("Type:         🔌 Other USB Device\n")
-	}
-
-	if info.Speed != "" {
-		msg.WriteString(fmt.Sprintf("Speed:       %s\n", info.Speed))
-	}
-
-	msg.WriteString("\n")
-	msg.WriteString("⚠️  SECURITY NOTICE:\n")
-	msg.WriteString("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n")
-	msg.WriteString("• Authorizing allows FULL access to this device\n")
-	msg.WriteString("• Data can be read from or written to this device\n")
-	msg.WriteString("• Malicious devices can simulate keyboard input\n")
-	msg.WriteString("• Only authorize devices you trust completely\n\n")
-	msg.WriteString("Enter your system password to authorize this device:\n\n")
-	msg.WriteString("Password: ")
-
-	return msg.String()
-}
-
-// escapeAppleScript escapes special characters for AppleScript
-func escapeAppleScript(s string) string {
-	replacer := strings.NewReplacer(
-		`\`, `\\`,
-		`"`, `\"`,
-		"\n", `\n`,
-		"\r", `\r`,
-		"\t", `\t`,
-	)
-	return replacer.Replace(s)
+	return os.Rename(tmp, am.dbPath)
 }
