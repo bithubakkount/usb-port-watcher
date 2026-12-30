@@ -1,0 +1,6 @@
+scan_interval: 2
+auto_approve: []
+auth_db_path: "/var/db/usbguard/auth.db"
+block_unknown_devices: true
+log_all_access: true
+show_desktop_notifications: true
